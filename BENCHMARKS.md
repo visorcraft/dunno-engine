@@ -1,8 +1,91 @@
-# DUNNO Engine `1.1.0` — Verified Benchmarks
+# DUNNO Engine `1.2.0` — Verified Benchmarks
 
-Strictly factual summary of empirically measured throughput, correctness, reliability, and coding evaluation results for **DUNNO Engine `1.1.0`** (CUDA SM120 patches `0054`–`0087`, excluding omitted `0064`; Apple Silicon Metal 4 patches `0001`–`0006` on `ashhart/TensorFold@40c4595f9`; and **`proxy/dunno_proxy.py`** in default **DUNNO Minimal `max`, `210K`** mode), alongside `1.0.2`, `1.0.1`, historical `1.0.0`, development, and upstream baselines.
+Strictly factual summary of empirically measured throughput, correctness, reliability, and coding evaluation results for **DUNNO Engine `1.2.0`** (CUDA SM120 patches `0054`–`0087`, excluding omitted `0064`; unified-tree patches `patches/metal/0001`–`0011` on `ashhart/TensorFold@40c4595f9`; and **`proxy/dunno_proxy.py`** in default **DUNNO Minimal `max`, `210K`** mode), alongside `1.0.2`, `1.0.1`, historical `1.0.0`, development, and upstream baselines.
 
 Every row specifies exact **hardware**, **weights**, **engine/proxy stack**, **reasoning effort**, and **harness disclosure** (e.g., `command_timeout=300s` vs. stock `60s`). All evaluations below are complete and verified.
+
+---
+
+## 0A. Release 1.2.0 Opt-In `O(1)` KV: `--kv-compress` + `--horizon-kv` (`patches/metal/0007`–`0011`)
+
+Default serving is unchanged: `--kv-compress=off` and no `--horizon-kv`. Everything below needs `--kv-compress=budget-splice`, plus `--horizon-kv` for the archive rows. The `int8` cold archive is **lossy**. It recovers evicted context, but it is **not** bit-exact with uncompressed attention, so no bit-exact claim is made for engaged runs.
+
+**Provenance.** Each receipt below was measured on its source tree, not on the rebased `1.2.0` tree:
+- Metal receipts: `c7c09109a`, i.e. `0001`–`0003` + `#6663` + `[T130]`–`[T136]`.
+- CUDA runtime receipts (RTX 5090 VRAM, needle A/B, RAM-cap isolation): `a6993a86a`, i.e. `0001`–`0003` + `#6663` + `[T130]`–`[T136]` + the CUDA runtime commits.
+- CUDA `ptxas` contract (`109` regs, `sm_80/86/89/120/121`): `4b570f4f5`, which adds only the 2 contract files (`inkling2_hkv_pending.zig`, `measurements/pending_133.zig`) on top of `a6993a86a`. `0011` ships the `4b570f4f5` state.
+
+The `1.2.0` stack adds `0005`/`0006` and the chip-aware half of `0004` underneath. The rebased `0007`–`0011` diff is line-identical to the source range, with two exceptions. `[T130]`'s `.trim` vtable entry moved into `[T127]`'s static vtable. `0011` also carries one post-audit CUDA fix: `0` prompt-cache bytes under `--kv-compress`, in the host-side open path, with no kernel change. On the `1.2.0` tree the host suites, CUDA cross-compiles and Metal GPU kernel gates were re-run (§0A.3). Live serving benchmarks were **not** re-run on it.
+
+### 0A.1 Apple M5 Max (128 GiB) Metal — `Inkling-2-Mini-Derisked`, `--context 4096 --kv-compress budget-splice --kv-budget 2048 --horizon-kv --parallel 1 --no-drafts`, tree `c7c09109a`
+
+| Context | Clean needle recall (reply) | `Cache.kv` | Cold `int8` archive RAM | Decode tok/s |
+|---:|---:|---:|---:|---:|
+| `3.5K` | `3/3` | `448.0 MiB` | `24,788,992 B` | `22.3–23.0` |
+| `16K` | `4/4` | `448.0 MiB` | `217.6 MiB` | `21.7–22.3` |
+| `32K` | `4/4` | `448.0 MiB` | `483.5 MiB` | `20.4–22.1` |
+| `64K` | `4/4` | `448.0 MiB` | `1,012.7 MiB` | `20.0–21.3` |
+| `128K` | `6/6` | `448.0 MiB` | `2,069.4–2,069.8 MiB` | `19.8–20.9` |
+| `256K` | `5/6` | `448.0 MiB` | `4,184.9–4,185.4 MiB` (`4.09 GiB`) | `17.1–19.0` |
+
+- **Totals:** `26/27` clean reply recall. By location: retained sink `6/6`, archived middle `14/15`, retained tail `6/6`. The one miss is `256K mid25`: it ended `finish=length` with an empty reply, and the cause is undetermined. The same key was recovered in the `256K` 4-key probe. `Cache.kv` was `469,762,048 B` on every row. That is the engine's allocation for the `--context 4096` physical window, with `physical_kv_tokens = 2048` (`--kv-budget`) on every row. At `256K`, the single-key probes reached `261,522` logical tokens (`259,474` archived), and the 4-key probe reached `261,548` logical tokens (`259,500` archived).
+- **Archive size:** `1.9385×` smaller than the reconstructed `[T132]` page-priced BF16 archive on every context.
+- **Zero-eviction parity (prompts `< 2048`, `--horizon-kv` ON vs OFF):** `3/3` matching generated-token fingerprints, with a `0 B` Metal allocation delta.
+- **Noisy synergy:** at `32K` / `128K`, `5/5` keys recalled verbatim with `2.53 MiB` / `35.09 MiB` of cold RAM.
+- **Fail-closed caps, prefill boundary (non-streaming):** `--horizon-kv-ram-mib 16` and `48` both filled during prefill and returned HTTP `500 HorizonKvRamFull`. The server stayed alive, with `0/0` archive after the request and a clean follow-up reply.
+- **Prefill boundary, streaming (`stream=true`, server code path, not a live receipt):** the HTTP `200` SSE stream is already open, so the server sends an SSE `server_error` event followed by `[DONE]`, and stays healthy.
+- **Decode boundary (by design, covered by host tests):** if the archive fills during decode, the engine logs `inkling2_loop: --horizon-kv archive full`, frees that stream's archive, and ends only that stream with `finish_reason="length"`. Sibling streams continue. No live decode-exhaustion request is part of these receipts.
+- **Disk writes (engaged):** the archive is RAM-only and disk spill is refused under `--kv-compress`. `0` non-Metal write files were seen across 31 sampled snapshots. The snapshots were post-request `lsof` samples that excluded `.log` files and Metal shader-cache (`/com.apple.metal/`) paths; they do not catch transient writes between samples. `mac-metal/serve_metal.sh` writes normal engine and proxy `.log` files.
+- **Cold-decode kernel (Phase 2B):** microbenchmarked on `d63863c8b`, matched work. `4.552 ms` at `128K` (`479 GB/s`) vs Phase 2A `15.627 ms`, i.e. `3.433×` faster. `9.022 ms` at `256K` (`487 GB/s`), i.e. `3.396×` faster. This is `87.7–88.4%` of the measured streaming ceiling.
+- **Served ABBA decode (`d63863c8b` vs Phase 2A `6a8b7daeb`):** `+22.25%` at `128K` and `+38.52%` at `256K`. These are observed rates, and the generation lengths differ between the two sides.
+- **Metal kernel contract on `c7c09109a`:** `5/5` kernels pass gates 1–4, `9/9` planted controls are red, and there are `0` limit problems.
+
+### 0A.2 NVIDIA RTX 5090 (32 GB, `sm_120`, CUDA `13.3.1`) — `Inkling-2-Mini-Derisked`, runtime tree `a6993a86a` (contract `4b570f4f5`)
+
+**O(1) device memory.** `nvidia-smi` used MiB by configured context:
+
+| Context | `--kv-compress=off` | `budget-splice` (4K) | `budget-splice` (4K) + `--horizon-kv` |
+|---:|---:|---:|---:|
+| `32,768` | `22,668` | `22,868` | `23,000` |
+| `131,072` | `25,814` | `22,868` | `23,000` |
+| `262,144` | `30,104` | `22,868` | `23,000` |
+| `524,288` | `CUDA_ERROR_OUT_OF_MEMORY` | `22,868` | `23,000` |
+| `1,048,576` | `CUDA_ERROR_OUT_OF_MEMORY` | `22,868` | `23,000` |
+
+**Needle A/B (evicted middle zone).** Each cell gives recall, completion tokens, server `sha=`, TTFT and decode tok/s:
+
+| Prompt tok | `off` | `budget-splice` | `budget-splice + --horizon-kv` | Archived tok / pinned RAM |
+|---:|---|---|---|---:|
+| `31,981` | yes · `114` · `7004d33538e8` · `5.00 s` · `92.3` | no (`finish=length`) · `512` · `e25bfd8cc4ae` · `4.93 s` · `96.5` | **yes · `114` · `7004d33538e8`** · `8.25 s` · `40.4` | `27,885` / `449.4 MiB` |
+| `63,918` | yes · `111` · `82adccc86407` · `10.55 s` · `87.2` | no (`finish=length`) · `512` · `6d2d521aa546` · `9.91 s` · `96.5` | **yes · `111` · `82adccc86407`** · `27.06 s` · `25.0` | `59,822` / `964.2 MiB` |
+| `119,812` | yes · `115` · `773653b593d3` · `21.41 s` · `78.7` | no (`finish=length`) · `512` · `af530ce5ac55` · `18.61 s` · `96.5` | **yes · `115` · `773653b593d3`** · `86.13 s` · `14.8` | `115,716` / `1,865.0 MiB` |
+
+- **Output match on these 3 prompts:** `--horizon-kv` output matched `off` exactly (same `sha=` and same length). This is a per-prompt observation, not a general bit-exact guarantee.
+- **Disk writes (engaged):** process write-bytes delta was `0 B` on every measured request. Unified-tree CUDA with `--kv-compress=off` is different: it inherits upstream TensorFold `#3619` automatic prompt-cache SSD spilling unless `--spill-gib 0` is passed. The `off` column here is a memory/quality baseline, not a `0 B` SSD claim. The production `scripts/build_cuda.sh` / `rtx5090/` / `rtx6000/` / `colab/` stacks keep `--prompt-cache-disk` OFF.
+- **Trade-off:** `--horizon-kv` exchanges `O(N)` VRAM for pinned host RAM (about `16.9 KB` per archived token) plus cold-archive scans. TTFT is `1.65–4.02×` slower and decode is `56–81%` slower than `off` at `32K`–`120K`. What it buys is `512K`–`1M` configured contexts on a 32 GB GPU, where `off` OOMs.
+- **Kernels:**
+  - GPU parity (`tf-cuda-test inkling2-hkv`): `5/5` pass. Max error vs dense FP64 is `0.00027` against a `0.00787` bound.
+  - `ptxas`, shipped contract: `zig/src/core/contract/measurements/pending_133.zig` records `nvcc 13.3` five-SM fatbins built with `cuda_fatbin.zig` flags (`torch_flags + -O3 + -std=c++20`). It covers `sm_80 / 86 / 89 / 120 / 121` with `0` spills across all 20 kernel × SM builds. Registers per kernel: `quantize 29/30/30/31/31`, `prep 26/26/26/28/28`, `cold 78/80/80/109/109` (`26,368 B` static smem on every SM), `merge 32/40/40/40/40`. So `tf_ink2_hkv_cold` is **`109` regs, `26,368 B` smem on `sm_120`** in the shipped build.
+  - `ptxas`, earlier standalone sweep: a separate standalone `nvcc` sweep on `sm_89 / 90 / 120` was a different invocation from the shipped fatbin build. It reported `111` regs, `26,368 B` smem, `0` stack and `0` spills for `tf_ink2_hkv_cold` on `sm_120`. Both runs agree on smem and on `0` spills. For the shipped build, the `pending_133.zig` figure of `109` is the authoritative one.
+- **RAM-cap isolation (`--parallel 2 --horizon-kv-ram-mib 64`):** the survivor stream (`6,049` tok) got HTTP `200` with exact recall. The overflow stream (`18,041` tok, non-streaming) filled the archive during prefill and got a clean HTTP `500` (`inkling2_loop: the --horizon-kv archive is full (--horizon-kv-ram-mib): this stream ends`). The server stayed alive, and the archive went back to `0` tokens / `0 B`.
+- **Not measured:** the production `scripts/build_cuda.sh` image (`dc2ca8a1` + `0054`–`0087`) does not contain these patches, so this section has no numbers for it.
+
+### 0A.3 Release-Tree Verification (`1.2.0` stack rebuilt on this Mac)
+- **Clean apply:** a fresh `40c4595f9` checkout takes `0001`–`0011` through `git apply --check` + `git apply` with `0` rejects and empty stderr. The resulting tree is `a8c4a610fc59`, identical to the tested tree.
+- **`scripts/build_metal.sh --dry-run-patches`:** fetched the pinned commit from GitHub, all `SHA256SUMS.txt` entries returned `OK`, and `11/11` patches applied. The resulting tree is the same `a8c4a610fc59`.
+- **Production CUDA stack:** `dc2ca8a1` + MiaAI `0001`–`0050` (`43aa991`) + `0054`–`0087` applies `83/83` cleanly in Dockerfile glob order.
+- **Host tests (Zig `0.17.0`, Apple M5 Max):**
+  - `test-inkling2-v6p-metal-host` / `test-inkling2-gpu-tokens-host` / `compile-inkling2-native-host`: `681 passed, 1 skipped, 0 failed` + `91/91`.
+  - `test-inkling2-cuda-kv-host`: `31 passed, 0 skipped, 0 failed`. This was run directly with the step's filters and includes the `kv-compress prompt cache` regression test (both modes × automatic / `8 GiB`).
+  - `test-inkling2-cuda-host` family module: `140/140` (run directly). `test-contract-images-host`: pass.
+  - `zig test horizon_format.zig`: `5/5`.
+  - `test-kernel-symbols-host`: pass.
+- **CUDA cross-compiles:** `compile-cuda-cli` + `compile-cuda-tests` with `-Dtarget=x86_64-linux-gnu` both succeed.
+- **Metal GPU on M5 Max (release tree):**
+  - `tf-kernel-contract --only "metal inkling2 horizon"`: `5/5` kernels pass gates 1–4, `9/9` planted controls are red with `0` missed, and there are `0` limit problems. Cold-decode worst case is `0.106` of the FP64 bound, the same as `c7c09109a`.
+  - `test-inkling2-metal-host`: `410 passed, 15 skipped, 0 failed`.
+- **Full `scripts/build_metal.sh` (ReleaseFast) on M5 Max:** `dunno --version` reports `dunno 1.2.0 (based on TensorFold)`. The symbol gates pass: `TF_INK2_KV_SPLICE`, `DUNNO_PGMD`, `TF_QWEN4_METAL_PROJECTION`, `--kv-compress`, `--horizon-kv`. All required DUNNO and upstream notice files are installed.
+- **Not re-run on the release tree:** live serving benchmarks (§0A.1–0A.2) and CUDA GPU execution. The CUDA backend was cross-compiled only, because no NVIDIA device was used for this release check.
 
 ---
 
