@@ -528,7 +528,7 @@ class TestOfficialConformanceSuite(unittest.TestCase):
         import numpy as np
 
         positives = self.vectors["positive"]
-        self.assertEqual(len(positives), 11)
+        self.assertEqual(len(positives), 15)
         for v in positives:
             with self.subTest(fixture=v["id"]):
                 lp = self.mk.load_mongrelkv_page(
@@ -548,6 +548,12 @@ class TestOfficialConformanceSuite(unittest.TestCase):
                         for lid in v["layer_ids"]:
                             h.update(np.ascontiguousarray(staged.layers[lid].k_f32, dtype="<f4").tobytes())
                             h.update(np.ascontiguousarray(staged.layers[lid].v_f32, dtype="<f4").tobytes())
+                        self.assertEqual(h.hexdigest(), v["dequant_f32_le_sha256"])
+                    elif v["scope"] == "generic_mla":
+                        h = hashlib.sha256()
+                        for lv in lp.page.layers:
+                            self.assertIsNone(lv.v)
+                            h.update(np.ascontiguousarray(lv.k, dtype="<f4").tobytes())
                         self.assertEqual(h.hexdigest(), v["dequant_f32_le_sha256"])
                     else:
                         # fa_plus_22 (includes local layer 22): verify all layers' k/v FP32 SHA-256
@@ -594,7 +600,7 @@ class TestOfficialConformanceSuite(unittest.TestCase):
 
     def test_all_33_negative_binary_fixtures_rejected(self) -> None:
         negatives = self.vectors["negative"]
-        self.assertEqual(len(negatives), 33)
+        self.assertEqual(len(negatives), 38)
         for v in negatives:
             with self.subTest(fixture=v["id"]):
                 blob = (self.cdir / v["path"]).read_bytes()
@@ -2595,6 +2601,500 @@ class TestFastValidationAndCacheReuse(unittest.TestCase):
             ca.get("t1", hb)
         self.assertEqual(ca.get("t1", ha), b"blob-a")
         self.assertEqual(ca.get("t1", hc), b"blob-c")
+
+    def test_fwht_and_mla9_validation_forwarding_and_policy_gates(self) -> None:
+        """Verify FWHT (layer_quant_id 4..7) and generic_mla (scope_id=9) validation, forwarding, and policy."""
+        import numpy as np
+
+        mk = self.mk
+        rng = np.random.default_rng(1204)
+
+        # 1. Gemma4 FWHT v2 page (k_int8_v_int4_g32_fwht + k_int4_v_int4_g32_fwht)
+        g4_layers = {
+            lid: (
+                rng.standard_normal((4, 2, 64)).astype(np.float32),
+                rng.standard_normal((4, 2, 64)).astype(np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        g4_quants = {
+            5: mk.KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+            11: mk.KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+            17: mk.KvQuantKind.INT8_G32,
+            23: mk.KvQuantKind.BF16,
+        }
+        g4_fwht_blob = mk.encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=4,
+            layers_kv=g4_layers,
+            layer_quants=g4_quants,
+            n_kv_heads=2,
+        )
+
+        # 2. MLA9 (scope_id=9) v2 page with mla_int4_g32_fwht_b512 (head_dim=576) and mla_int4_g32_fwht (head_dim=512)
+        mla_b512_blob = mk.encode_mkkv_v2(
+            scope="generic_mla",
+            n_tokens=3,
+            layers_kv={
+                0: (rng.standard_normal((3, 1, 576)).astype(np.float32), None),
+                1: (rng.standard_normal((3, 1, 576)).astype(np.float32), None),
+            },
+            layer_quants={
+                0: mk.KvQuantKind.MLA_INT4_G32_FWHT_B512,
+                1: mk.KvQuantKind.MLA_INT4_G32_FWHT_B512,
+            },
+            n_kv_heads=1,
+        )
+        mla_i4_blob = mk.encode_mkkv_v1(
+            scope="generic_mla",
+            quant=mk.KvQuantKind.INT4_G32,
+            n_tokens=2,
+            layers_kv={0: (rng.standard_normal((2, 1, 64)).astype(np.float32), None)},
+            n_kv_heads=1,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            pages = Path(td) / "pages"
+            pages.mkdir()
+            (pages / "g4_fwht.mkkv").write_bytes(g4_fwht_blob)
+            (pages / "mla_b512.mkkv").write_bytes(mla_b512_blob)
+            (pages / "mla_i4.mkkv").write_bytes(mla_i4_blob)
+
+            # Gemma4 policy accepts FWHT 4..5 and forwards metadata + swa_skip_span
+            pol_g4 = dmk.MongrelKVPolicy.build(allowed_dirs=[str(pages)], arch="gemma4")
+            vc_g4 = dmk.MongrelKVVerificationCache.from_policy(pol_g4)
+            req_g4 = json.dumps(
+                {
+                    "model": "gemma-4",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "mongrel_kv": {"page_path": "g4_fwht.mkkv"},
+                }
+            ).encode("utf-8")
+            prep_g4 = dmk.prepare_mongrel_kv_chat_request(
+                req_g4,
+                policy=pol_g4,
+                effective_model_profile="generic",
+                backend_model="gemma-4",
+                backend_name="Gemma-4",
+                supported_efforts=("none",),
+                base_model="gemma-4",
+                model_suffix=None,
+                verification_cache=vc_g4,
+            )
+            mk_fwd_g4 = prep_g4.upstream_req["mongrel_kv"]
+            self.assertEqual(mk_fwd_g4["scope"], "fa_5_11_17_23")
+            self.assertFalse(mk_fwd_g4["is_mla"])
+            self.assertTrue(mk_fwd_g4["has_fwht"])
+            self.assertEqual(
+                mk_fwd_g4["layer_quants"],
+                [["k_int8_v_int4_g32_fwht", "k_int4_v_int4_g32_fwht", "int8_g32", "bf16"]],
+            )
+            self.assertIsNotNone(prep_g4.swa_skip_span)
+
+            # Gemma4 policy rejects generic_mla fail-closed
+            req_mla = json.dumps(
+                {
+                    "model": "deepseek-v3",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "mongrel_kv": {"page_path": "mla_b512.mkkv"},
+                }
+            ).encode("utf-8")
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    req_mla,
+                    policy=pol_g4,
+                    effective_model_profile="generic",
+                    backend_model="gemma-4",
+                    backend_name="Gemma-4",
+                    supported_efforts=("none",),
+                    base_model="gemma-4",
+                    model_suffix=None,
+                )
+
+            # MLA policy accepts scope_id=9 + FWHT b512 and forwards is_mla=True, has_fwht=True, no swa_skip_span
+            pol_mla = dmk.MongrelKVPolicy.build(allowed_dirs=[str(pages)], arch="deepseek-v3")
+            self.assertEqual(pol_mla.arch, "mla")
+            vc_mla = dmk.MongrelKVVerificationCache.from_policy(pol_mla)
+            prep_mla = dmk.prepare_mongrel_kv_chat_request(
+                req_mla,
+                policy=pol_mla,
+                effective_model_profile="generic",
+                backend_model="deepseek-v3",
+                backend_name="DeepSeek-MLA",
+                supported_efforts=("none",),
+                base_model="deepseek-v3",
+                model_suffix=None,
+                verification_cache=vc_mla,
+            )
+            self.assertEqual(prep_mla.arch, "mla")
+            self.assertIsNone(prep_mla.swa_skip_span)
+            mk_fwd_mla = prep_mla.upstream_req["mongrel_kv"]
+            self.assertEqual(mk_fwd_mla["scope"], "generic_mla")
+            self.assertTrue(mk_fwd_mla["is_mla"])
+            self.assertTrue(mk_fwd_mla["has_fwht"])
+            self.assertEqual(
+                mk_fwd_mla["layer_quants"],
+                [["mla_int4_g32_fwht_b512", "mla_int4_g32_fwht_b512"]],
+            )
+            self.assertNotIn("swa_skip_span", mk_fwd_mla)
+
+            # MLA policy rejects 2-plane GQA MKKV fail-closed
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    req_g4,
+                    policy=pol_mla,
+                    effective_model_profile="generic",
+                    backend_model="deepseek-v3",
+                    backend_name="DeepSeek-MLA",
+                    supported_efforts=("none",),
+                    base_model="deepseek-v3",
+                    model_suffix=None,
+                )
+
+            # Policy gates: allow_kv_int4_fwht=False, allow_mla_int4=False, allow_mla_int4_fwht=False
+            pol_no_kv_fwht = dmk.MongrelKVPolicy.build(
+                allowed_dirs=[str(pages)], arch="gemma4", allow_kv_int4_fwht=False
+            )
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    req_g4,
+                    policy=pol_no_kv_fwht,
+                    effective_model_profile="generic",
+                    backend_model="gemma-4",
+                    backend_name="Gemma-4",
+                    supported_efforts=("none",),
+                    base_model="gemma-4",
+                    model_suffix=None,
+                    verification_cache=vc_g4,
+                )
+
+            pol_no_mla_fwht = dmk.MongrelKVPolicy.build(
+                allowed_dirs=[str(pages)], arch="mla", allow_mla_int4=True, allow_mla_int4_fwht=False
+            )
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    req_mla,
+                    policy=pol_no_mla_fwht,
+                    effective_model_profile="generic",
+                    backend_model="deepseek-v3",
+                    backend_name="DeepSeek-MLA",
+                    supported_efforts=("none",),
+                    base_model="deepseek-v3",
+                    model_suffix=None,
+                    verification_cache=vc_mla,
+                )
+
+            pol_no_mla_i4 = dmk.MongrelKVPolicy.build(
+                allowed_dirs=[str(pages)], arch="mla", allow_mla_int4=False
+            )
+            req_mla_i4 = json.dumps(
+                {
+                    "model": "deepseek-v3",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "mongrel_kv": {"page_path": "mla_i4.mkkv"},
+                }
+            ).encode("utf-8")
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    req_mla_i4,
+                    policy=pol_no_mla_i4,
+                    effective_model_profile="generic",
+                    backend_model="deepseek-v3",
+                    backend_name="DeepSeek-MLA",
+                    supported_efforts=("none",),
+                    base_model="deepseek-v3",
+                    model_suffix=None,
+                )
+
+            # Gemma 4 staging rejects generic_mla explicitly
+            lp_mla = mk.load_mongrelkv_page("mla_b512.mkkv", allowed_dir=pages)
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.stage_mkkv_for_gemma4([lp_mla], pos_offset=0)
+
+            # /props advertises FWHT & MLA capabilities truthfully according to policy
+            props_mla = dmk.build_props_payload(
+                policy=pol_mla,
+                effective_model_profile="generic",
+                backend_model="deepseek-v3",
+                backend_name="DeepSeek-MLA",
+            )
+            self.assertTrue(props_mla["supports_mongrel_kv"])
+            self.assertTrue(props_mla["supports_mongrel_kv_fwht"])
+            self.assertTrue(props_mla["supports_mongrel_kv_mla"])
+            self.assertFalse(props_mla["supports_mongrel_kv_kv_min_pos"])
+            self.assertEqual(props_mla["arch"], "mla")
+
+            props_no_kv_fwht = dmk.build_props_payload(
+                policy=pol_no_kv_fwht,
+                effective_model_profile="generic",
+                backend_model="gemma-4",
+                backend_name="Gemma-4",
+            )
+            self.assertFalse(props_no_kv_fwht["supports_mongrel_kv_fwht"])
+            props_no_mla_fwht = dmk.build_props_payload(
+                policy=pol_no_mla_fwht,
+                effective_model_profile="generic",
+                backend_model="deepseek-v3",
+                backend_name="DeepSeek-MLA",
+            )
+            self.assertFalse(props_no_mla_fwht["supports_mongrel_kv_fwht"])
+            props_no_mla_i4 = dmk.build_props_payload(
+                policy=pol_no_mla_i4,
+                effective_model_profile="generic",
+                backend_model="deepseek-v3",
+                backend_name="DeepSeek-MLA",
+            )
+            self.assertFalse(props_no_mla_i4["supports_mongrel_kv_fwht"])
+
+    def test_toctou_safe_stat_verified_hydrated_first_fast_path(self) -> None:
+        """Verify stat-verified hydrated-first fast path skips disk reads/hashing and fails closed on mutations."""
+        from unittest import mock
+
+        mk = self.mk
+        sec = self.vectors["security"]
+        bb = sec["bound_bundle"]
+        sys_prompt = "You are a concise, faithful assistant answering from memory."
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pages = root / "pages"
+            pages.mkdir()
+            page_dst = pages / "doc.mkkv"
+            raw_dst = pages / "doc.raw"
+            mf_dst = pages / "doc.manifest.json"
+            shutil.copy2(self.cdir / bb["page_path"], page_dst)
+            shutil.copy2(self.cdir / bb["raw_path"], raw_dst)
+            shutil.copy2(self.cdir / bb["manifest_path"], mf_dst)
+            key_file = _make_hmac_key_file(root, bb["hmac_key_utf8"].encode("utf-8"))
+            bfp_src = self.cdir / bb["base_fingerprint_path"]
+
+            pol = dmk.MongrelKVPolicy.build(
+                allowed_dirs=[str(pages)],
+                arch="gemma4",
+                hmac_key_file=str(key_file),
+                base_fingerprint=str(bfp_src),
+                system_prompt_sha256=bb["expected_system_prompt_sha256"],
+                immutable_page_cache=False,
+            )
+            vc = dmk.MongrelKVVerificationCache.from_policy(pol)
+            req_bytes = json.dumps(
+                {
+                    "model": "gemma-4",
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": "hello"},
+                    ],
+                    "mongrel_kv": {"page_path": "doc.mkkv", "tenant_id": "t_stat"},
+                }
+            ).encode("utf-8")
+
+            # 1. Cold load reads disk, verifies, and populates path-meta (not yet hydrated!).
+            prep1 = dmk.prepare_mongrel_kv_chat_request(
+                req_bytes,
+                policy=pol,
+                effective_model_profile="generic",
+                backend_model="gemma-4",
+                backend_name="Gemma-4",
+                supported_efforts=("none",),
+                base_model="gemma-4",
+                model_suffix=None,
+                verification_cache=vc,
+            )
+            st1 = vc.stats()
+            self.assertEqual(st1["stat_fast_path_hits"], 0)
+            self.assertEqual(st1["stat_fast_path_misses"], 1)
+            self.assertEqual(st1["path_meta_entries"], 1)
+            self.assertEqual(st1["hydrated_entries"], 0)
+
+            # 1b. Before backend confirms hydration, stat-fast MUST NOT bypass disk read (hydrated-first gate!).
+            prep_unhydrated = dmk.prepare_mongrel_kv_chat_request(
+                req_bytes,
+                policy=pol,
+                effective_model_profile="generic",
+                backend_model="gemma-4",
+                backend_name="Gemma-4",
+                supported_efforts=("none",),
+                base_model="gemma-4",
+                model_suffix=None,
+                verification_cache=vc,
+            )
+            self.assertEqual(prep_unhydrated.page_sha256s, prep1.page_sha256s)
+            self.assertEqual(vc.stats()["stat_fast_path_hits"], 0)
+            self.assertEqual(vc.stats()["digest_hits"], 1)
+
+            # Mark backend hydration confirmed (as handle_mongrel_kv_request does on HTTP 200).
+            self.assertEqual(vc.mark_hydrated_request(prep1, pol), 1)
+            self.assertEqual(vc.stats()["hydrated_entries"], 1)
+
+            # 2. Warm hydrated request MUST hit stat-verified fast path with ZERO disk reads and ZERO hashing.
+            with mock.patch.object(
+                dmk,
+                "_read_confined_leaf_with_id",
+                side_effect=AssertionError("must not read page bytes on stat-verified fast hit"),
+            ), mock.patch.object(
+                dmk,
+                "_compute_page_digests",
+                side_effect=AssertionError("must not hash page bytes on stat-verified fast hit"),
+            ):
+                prep2 = dmk.prepare_mongrel_kv_chat_request(
+                    req_bytes,
+                    policy=pol,
+                    effective_model_profile="generic",
+                    backend_model="gemma-4",
+                    backend_name="Gemma-4",
+                    supported_efforts=("none",),
+                    base_model="gemma-4",
+                    model_suffix=None,
+                    verification_cache=vc,
+                )
+            self.assertEqual(prep2.page_sha256s, prep1.page_sha256s)
+            self.assertEqual(prep2.cache_salt, prep1.cache_salt)
+            self.assertEqual(vc.stats()["stat_fast_path_hits"], 1)
+
+            # 3. Per-request constraint mismatch still fails closed on stat-fast hit.
+            bad_sha_req = json.dumps(
+                {
+                    "model": "gemma-4",
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": "hello"},
+                    ],
+                    "mongrel_kv": {
+                        "page_path": "doc.mkkv",
+                        "tenant_id": "t_stat",
+                        "expected_sha256": "0" * 64,
+                    },
+                }
+            ).encode("utf-8")
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    bad_sha_req,
+                    policy=pol,
+                    effective_model_profile="generic",
+                    backend_model="gemma-4",
+                    backend_name="Gemma-4",
+                    supported_efforts=("none",),
+                    base_model="gemma-4",
+                    model_suffix=None,
+                    verification_cache=vc,
+                )
+
+            # 4. Hydrated-first gate: clearing hydrated cache forces full read (no stat shortcut).
+            vc.invalidate_hydrated_cache()
+            prep3 = dmk.prepare_mongrel_kv_chat_request(
+                req_bytes,
+                policy=pol,
+                effective_model_profile="generic",
+                backend_model="gemma-4",
+                backend_name="Gemma-4",
+                supported_efforts=("none",),
+                base_model="gemma-4",
+                model_suffix=None,
+                verification_cache=vc,
+            )
+            self.assertEqual(prep3.page_sha256s, prep1.page_sha256s)
+            self.assertEqual(vc.stats()["stat_fast_path_hits"], 1)
+
+            # Re-hydrate, then test ctime/mode change (chmod) MUST evict stale path-meta entry!
+            vc.mark_hydrated_request(prep3, pol)
+            os.chmod(page_dst, 0o640)
+            st_before = vc.stats()
+            prep4 = dmk.prepare_mongrel_kv_chat_request(
+                req_bytes,
+                policy=pol,
+                effective_model_profile="generic",
+                backend_model="gemma-4",
+                backend_name="Gemma-4",
+                supported_efforts=("none",),
+                base_model="gemma-4",
+                model_suffix=None,
+                verification_cache=vc,
+            )
+            self.assertEqual(prep4.page_sha256s, prep1.page_sha256s)
+            self.assertEqual(
+                vc.stats()["stat_stale_evictions"], st_before["stat_stale_evictions"] + 1
+            )
+
+            # 5. Same-size overwrite with backdated mtime still caught via ctime_ns change!
+            vc.mark_hydrated_request(prep4, pol)
+            orig_stat = os.stat(raw_dst)
+            orig_raw = raw_dst.read_bytes()
+            raw_dst.write_bytes(bytes([orig_raw[0] ^ 0xFF]) + orig_raw[1:])
+            os.utime(raw_dst, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    req_bytes,
+                    policy=pol,
+                    effective_model_profile="generic",
+                    backend_model="gemma-4",
+                    backend_name="Gemma-4",
+                    supported_efforts=("none",),
+                    base_model="gemma-4",
+                    model_suffix=None,
+                    verification_cache=vc,
+                )
+            raw_dst.write_bytes(orig_raw)
+
+            # 6. MONGRELKV_STRICT_DISK_REVERIFY=1 bypasses stat-fast; malformed value fails closed.
+            prep_re = dmk.prepare_mongrel_kv_chat_request(
+                req_bytes,
+                policy=pol,
+                effective_model_profile="generic",
+                backend_model="gemma-4",
+                backend_name="Gemma-4",
+                supported_efforts=("none",),
+                base_model="gemma-4",
+                model_suffix=None,
+                verification_cache=vc,
+            )
+            vc.mark_hydrated_request(prep_re, pol)
+            with mock.patch.dict(os.environ, {"MONGRELKV_STRICT_DISK_REVERIFY": "tru"}):
+                with self.assertRaises(dmk.DunnoMongrelKVError):
+                    dmk.prepare_mongrel_kv_chat_request(
+                        req_bytes,
+                        policy=pol,
+                        effective_model_profile="generic",
+                        backend_model="gemma-4",
+                        backend_name="Gemma-4",
+                        supported_efforts=("none",),
+                        base_model="gemma-4",
+                        model_suffix=None,
+                        verification_cache=vc,
+                    )
+            with mock.patch.dict(os.environ, {"MONGRELKV_STRICT_DISK_REVERIFY": "1"}):
+                hits_before = vc.stats()["stat_fast_path_hits"]
+                prep5 = dmk.prepare_mongrel_kv_chat_request(
+                    req_bytes,
+                    policy=pol,
+                    effective_model_profile="generic",
+                    backend_model="gemma-4",
+                    backend_name="Gemma-4",
+                    supported_efforts=("none",),
+                    base_model="gemma-4",
+                    model_suffix=None,
+                    verification_cache=vc,
+                )
+                self.assertEqual(prep5.page_sha256s, prep1.page_sha256s)
+                self.assertEqual(vc.stats()["stat_fast_path_hits"], hits_before)
+
+            # 7. Symlink replacement fails closed immediately on stat path!
+            orig_bytes = page_dst.read_bytes()
+            other = root / "outside.mkkv"
+            other.write_bytes(orig_bytes)
+            page_dst.unlink()
+            page_dst.symlink_to(other)
+            with self.assertRaises(dmk.DunnoMongrelKVError):
+                dmk.prepare_mongrel_kv_chat_request(
+                    req_bytes,
+                    policy=pol,
+                    effective_model_profile="generic",
+                    backend_model="gemma-4",
+                    backend_name="Gemma-4",
+                    supported_efforts=("none",),
+                    base_model="gemma-4",
+                    model_suffix=None,
+                    verification_cache=vc,
+                )
 
 
 if __name__ == "__main__":

@@ -997,7 +997,7 @@ class DunnoProxyConfig:
     # Opt-in MongrelKV (`MKKV` v1/v2 + `MHSP`/`CHSP` v1/v2) security & isolation knobs (ALL disabled by default)
     mongrel_kv_dirs: Tuple[str, ...] = ()
     mongrel_kv_allow_inline: bool = False
-    mongrel_kv_arch: str = "auto"  # "auto", "none", "gemma4", "qwen4", "nemotron"
+    mongrel_kv_arch: str = "auto"  # "auto", "none", "gemma4", "mla", "qwen4", "nemotron"
     mongrel_kv_hmac_key_file: str = ""
     mongrel_kv_base_fingerprint: str = ""
     mongrel_kv_is_oscar_rv_folded: Optional[bool] = None
@@ -1055,6 +1055,8 @@ class DunnoProxyConfig:
                 self.backend_name = "Qwen4-35B-A3B"
             elif self.mongrel_kv_arch in ("gemma4", "bolt", "gemma-4", "gemma_4"):
                 self.backend_name = "Gemma-4"
+            elif self.mongrel_kv_arch in ("mla", "deepseek", "deepseek-v2", "deepseek-v3", "deepseek_v2", "deepseek_v3", "generic_mla"):
+                self.backend_name = "DeepSeek-MLA"
             elif self.mongrel_kv_arch in ("nemotron", "cascade", "nemotron-h", "nemotron_h"):
                 self.backend_name = "Nemotron-H"
             else:
@@ -1690,7 +1692,7 @@ class RuntimeState:
             if hint is not None:
                 initial_mp = hint
                 self._probed_profile = True
-            elif cfg.mongrel_kv_arch in ("gemma4", "bolt", "gemma-4", "gemma_4", "nemotron", "cascade", "nemotron-h", "nemotron_h"):
+            elif cfg.mongrel_kv_arch in ("gemma4", "bolt", "gemma-4", "gemma_4", "mla", "deepseek", "deepseek-v2", "deepseek-v3", "deepseek_v2", "deepseek_v3", "generic_mla", "nemotron", "cascade", "nemotron-h", "nemotron_h"):
                 initial_mp = "generic"
             elif cfg.mongrel_kv_arch in ("qwen4", "qwen4_moe", "qwen-4", "qwen_4"):
                 initial_mp = "qwen4_moe"
@@ -9701,6 +9703,11 @@ def handle_mongrel_kv_request(
     if hollow:
         return 502, {"error": {"message": f"dunno proxy: mongrel_kv passthrough {hreason}", "type": "hollow_stream"}}
 
+    if state.mongrel_kv_verification_cache is not None:
+        state.mongrel_kv_verification_cache.mark_hydrated_request(
+            prepared, state.mongrel_kv_policy
+        )
+
     out = json.loads(json.dumps(j))
     out["model"] = orig_body.get("model", prepared.base_model)
     ch0 = (out.get("choices") or [{}])[0]
@@ -10282,9 +10289,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--mongrel-kv-arch",
-        choices=("auto", "none", "gemma4", "qwen4", "nemotron"),
+        choices=("auto", "none", "gemma4", "mla", "qwen4", "nemotron"),
         default=None,
-        help="Explicit backend architecture for MongrelKV format gating (auto, none, gemma4, qwen4, nemotron)",
+        help="Explicit backend architecture for MongrelKV format gating (auto, none, gemma4, mla, qwen4, nemotron)",
     )
     p.add_argument(
         "--mongrel-kv-hmac-key-file",
